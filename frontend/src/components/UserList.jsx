@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import axios from 'axios';
-import Popup from './Popup';
 
 const USER_PREF_API = import.meta.env.VITE_USER_PREF_API_URL || 'http://localhost:8081';
 
@@ -14,7 +13,7 @@ const UserList = () => {
             try {
                 const response = await axios.get(`${USER_PREF_API}/v1/users`);
                 setUsers(response.data);
-            } catch (err) {
+            } catch {
                 setError('Failed to fetch users. Is the backend running?');
             } finally {
                 setLoading(false);

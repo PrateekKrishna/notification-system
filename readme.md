@@ -1,8 +1,8 @@
 # 🔔 Notification Microservices System
 
-A production-ready, multi-channel notification platform built with a **Go microservices architecture**. Supports real-time delivery via **Email**, **SMS**, and **WhatsApp** with user preference management, async message queuing, Redis rate limiting, and a React dashboard.
+A multi-channel notification platform built with a **Go microservices architecture**. Supports real-time delivery via **Email**, **SMS**, and **WhatsApp** with user preference management, async message queuing, Redis rate limiting, and a React dashboard.
 
-🚀 **[Live Demo](https://frontend-production-49e6.up.railway.app)** · **[GitHub](https://github.com/PrateekKrishna/notification-system)**
+**[GitHub](https://github.com/PrateekKrishna/notification-system)**
 
 ---
 
@@ -46,7 +46,8 @@ A production-ready, multi-channel notification platform built with a **Go micros
 2. **Notification Service** checks the user's preferences in PostgreSQL and validates they've opted in to that channel
 3. If valid, the notification is logged as `PENDING` in the DB and its ID is published to **RabbitMQ**
 4. **Sender Service** picks up the message from the queue, fetches full details from the DB, and dispatches it via the appropriate provider
-5. The DB log is updated to `SENT`, `FAILED`, or `SKIPPED`
+5. If sending fails, the message waits in a delay queue and is retried after 5 seconds, 30 seconds and 2 minutes
+6. The DB log ends as `SENT`, `SKIPPED` (user opted out) or `FAILED` (all retries used)
 
 ---
 
@@ -133,7 +134,7 @@ type NotificationLog struct {
     Type      string  // "email" | "sms" | "whatsapp"
     Message   string
     Recipient string
-    Status    string  // "PENDING" | "SENT" | "FAILED" | "SKIPPED"
+    Status    string  // "PENDING" | "RETRYING" | "SENT" | "FAILED" | "SKIPPED"
 }
 ```
 
@@ -149,6 +150,7 @@ notification-system/
 │   └── sender_service/           # Async queue consumer & dispatcher
 ├── internal/
 │   ├── models/                   # Shared GORM data models
+│   ├── queue/                    # RabbitMQ queues and retry delays
 │   └── utils/                    # Shared utility functions
 ├── frontend/                     # React + Vite frontend
 │   ├── src/components/
@@ -228,14 +230,25 @@ In production (Railway), additionally set:
 DATABASE_URL=         # PostgreSQL connection string
 RABBITMQ_URL=         # amqp://... from CloudAMQP
 REDIS_URL=            # redis://... from Railway Redis
+TRUSTED_PROXIES=      # Proxy IPs or CIDRs allowed to set X-Forwarded-For
+DRY_RUN=true          # Keep on for a public demo: logs messages instead of sending them
 USER_PREF_SERVICE_URL= # Public URL of user-preference-service
+```
+
+---
+
+## Tests
+
+```bash
+go test ./...
+cd frontend && npm run lint && npm run build
 ```
 
 ---
 
 ## Deployment
 
-This project is deployed on **[Railway.app](https://railway.app)** using Docker.
+This project is set up to deploy on **[Railway.app](https://railway.app)** using Docker.
 
 **Infrastructure:**
 - PostgreSQL → Railway managed database
@@ -251,5 +264,7 @@ Each microservice is deployed as a separate Railway service using its own Docker
 - **Preference validation at two layers**: The Notification Service checks preferences before queuing, and the Sender Service re-checks before sending — ensuring correctness even with race conditions
 - **Decoupled services via RabbitMQ**: Notification intake is fast and non-blocking; actual sending is async
 - **Concurrent message processing**: Sender Service spawns a goroutine per message for parallelism
-- **Rate limiting via Redis**: Per-IP sliding window, 20 requests/minute, no DB calls needed
+- **Retries with backoff**: Failed sends go through RabbitMQ delay queues (TTL plus dead-lettering), so a retry survives a restart and never blocks other messages
+- **Bounded concurrency**: A prefetch limit caps the sender at 20 notifications in flight
+- **Rate limiting via Redis**: Per-IP fixed window, 20 requests/minute, no DB calls needed
 - **Environment-first config**: All connection strings read from env vars with localhost fallbacks for seamless local dev

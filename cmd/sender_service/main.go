@@ -2,13 +2,19 @@ package main
 
 import (
 	"encoding/json"
-	"io"
+	"errors"
+	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/PrateekKrishna/notification-system/internal/models"
+	"github.com/PrateekKrishna/notification-system/internal/queue"
 	"github.com/PrateekKrishna/notification-system/internal/utils"
 	"github.com/joho/godotenv"
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -22,6 +28,11 @@ import (
 var logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
 var twilioClient *twilio.RestClient
 var db *gorm.DB
+var dryRun bool
+var httpClient = &http.Client{Timeout: 10 * time.Second}
+
+// maxInFlight limits how many notifications are processed at once.
+const maxInFlight = 20
 
 func getEnv(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
@@ -45,6 +56,8 @@ func main() {
 	// This ensures the notification_logs table exists.
 	db.AutoMigrate(&models.NotificationLog{})
 
+	dryRun = getEnv("DRY_RUN", "false") == "true"
+
 	// Initialize the Twilio client.
 	twilioClient = twilio.NewRestClient()
 
@@ -58,14 +71,16 @@ func main() {
 	utils.FailOnError(logger, err, "Failed to open a channel")
 	defer ch.Close()
 
-	q, err := ch.QueueDeclare("notifications", true, false, false, false, nil)
-	utils.FailOnError(logger, err, "Failed to declare a queue")
+	utils.FailOnError(logger, queue.Declare(ch), "Failed to declare queues")
+	// Without a prefetch limit RabbitMQ hands over the whole backlog, one goroutine per message.
+	utils.FailOnError(logger, ch.Qos(maxInFlight, 0, false), "Failed to set prefetch")
+	utils.ExitOnClose(logger, conn, ch)
 
 	// The URL this service uses to call the user preference service
 	userPrefServiceURL := getEnv("USER_PREF_SERVICE_URL", "http://localhost:8081")
 
 	// Start consuming messages from the queue.
-	msgs, err := ch.Consume(q.Name, "", false, false, false, false, nil)
+	msgs, err := ch.Consume(queue.Main, "", false, false, false, false, nil)
 	utils.FailOnError(logger, err, "Failed to register a consumer")
 
 	logger.Info("Sender Service started. Waiting for messages.")
@@ -77,7 +92,7 @@ func main() {
 	go func() {
 		for d := range msgs {
 			// Launch a new goroutine for each message to process them concurrently.
-			go processMessage(d, userPrefServiceURL)
+			go processMessage(ch, d, userPrefServiceURL)
 		}
 	}()
 
@@ -85,77 +100,130 @@ func main() {
 	<-forever
 }
 
+// errUnsupportedType marks failures that retrying cannot fix.
+var errUnsupportedType = errors.New("unsupported notification type")
+
 // processMessage handles a single message from the queue.
-func processMessage(d amqp.Delivery, userPrefServiceURL string) {
+func processMessage(ch *amqp.Channel, d amqp.Delivery, userPrefServiceURL string) {
 	var qm models.QueueMessage
-	err := json.Unmarshal(d.Body, &qm)
-	if err != nil {
+	if err := json.Unmarshal(d.Body, &qm); err != nil {
 		logger.Error("Failed to decode queue message", "error", err)
 		d.Nack(false, false) // Discard malformed message.
 		return
 	}
 
 	var logEntry models.NotificationLog
-	result := db.First(&logEntry, qm.NotificationLogID)
-	if result.Error != nil {
-		logger.Error("Failed to find notification log in DB", "log_id", qm.NotificationLogID, "error", result.Error)
-		d.Nack(false, false)
+	if err := db.First(&logEntry, qm.NotificationLogID).Error; err != nil {
+		logger.Error("Failed to load notification log", "log_id", qm.NotificationLogID, "error", err)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			d.Nack(false, false)
+			return
+		}
+		retryOrFail(ch, d, &models.NotificationLog{Model: gorm.Model{ID: qm.NotificationLogID}}, err)
 		return
 	}
-	logger.Info("Processing message", "log_id", logEntry.ID, "user_id", logEntry.UserID)
+	// RabbitMQ delivers at least once, so a message can arrive again after it was handled.
+	if logEntry.Status == "SENT" || logEntry.Status == "SKIPPED" {
+		d.Ack(false)
+		return
+	}
 
-	resp, err := http.Get(userPrefServiceURL + "/v1/users/" + logEntry.UserID + "/preferences")
+	enabled, err := channelEnabled(userPrefServiceURL, logEntry.UserID, logEntry.Type)
 	if err != nil {
-		logger.Error("Failed to call user preference service", "error", err, "log_id", logEntry.ID)
+		retryOrFail(ch, d, &logEntry, err)
+		return
+	}
+	if !enabled {
+		finish(d, &logEntry, "SKIPPED")
+		return
+	}
+	if err := send(logEntry); err != nil {
+		retryOrFail(ch, d, &logEntry, err)
+		return
+	}
+	finish(d, &logEntry, "SENT")
+}
+
+// channelEnabled asks the user preference service whether the user still wants this channel.
+func channelEnabled(baseURL, userID, channel string) (bool, error) {
+	resp, err := httpClient.Get(baseURL + "/v1/users/" + url.PathEscape(userID) + "/preferences")
+	if err != nil {
+		return false, fmt.Errorf("user preference service: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, nil // no preferences means no opt-in
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("user preference service returned %d", resp.StatusCode)
+	}
+	var prefs []models.Preference
+	if err := json.NewDecoder(resp.Body).Decode(&prefs); err != nil {
+		return false, fmt.Errorf("user preference service: %w", err)
+	}
+	for _, p := range prefs {
+		if p.Channel == channel && p.Enabled {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// retryOrFail parks the message in the next delay queue, or marks it FAILED once retries run out.
+func retryOrFail(ch *amqp.Channel, d amqp.Delivery, logEntry *models.NotificationLog, cause error) {
+	attempt := queue.Attempt(d.Headers)
+	if attempt >= len(queue.RetryDelays) || errors.Is(cause, errUnsupportedType) {
+		logger.Error("Giving up on notification", "log_id", logEntry.ID, "retries", attempt, "error", cause)
+		finish(d, logEntry, "FAILED")
+		return
+	}
+	logger.Warn("Send failed, will retry", "log_id", logEntry.ID, "retry", attempt+1,
+		"delay", queue.RetryDelays[attempt].String(), "error", cause)
+	db.Model(logEntry).Update("Status", "RETRYING")
+	err := ch.Publish("", queue.RetryQueue(attempt), false, false, amqp.Publishing{
+		ContentType:  "application/json",
+		DeliveryMode: amqp.Persistent,
+		Headers:      amqp.Table{queue.AttemptHeader: int32(attempt + 1)},
+		Body:         d.Body,
+	})
+	if err != nil {
+		logger.Error("Failed to schedule retry", "log_id", logEntry.ID, "error", err)
 		d.Nack(false, true)
 		return
 	}
-	defer resp.Body.Close()
+	d.Ack(false)
+}
 
-	body, _ := io.ReadAll(resp.Body)
-	var prefs []models.Preference
-	json.Unmarshal(body, &prefs)
-
-	// Default to false. A notification is only sent if an explicit "enabled: true" preference is found.
-	shouldSend := false
-	for _, p := range prefs {
-		if p.Channel == logEntry.Type && p.Enabled {
-			shouldSend = true
-			break
-		}
+func finish(d amqp.Delivery, logEntry *models.NotificationLog, status string) {
+	if err := db.Model(logEntry).Update("Status", status).Error; err != nil {
+		logger.Error("Failed to save status", "log_id", logEntry.ID, "status", status, "error", err)
 	}
-
-	var sendErr error
-	if shouldSend {
-		switch logEntry.Type {
-		case "sms":
-			sendErr = sendSMS(logEntry)
-		case "email":
-			sendErr = sendEmail(logEntry)
-		case "whatsapp":
-			sendErr = sendWhatsApp(logEntry)
-		default:
-			logger.Warn("Unsupported notification type", "type", logEntry.Type, "log_id", logEntry.ID)
-		}
-	} else {
-		logger.Info("SKIPPED: User has no preference or has disabled this notification type", "log_id", logEntry.ID)
-	}
-
-	newStatus := "SENT"
-	if !shouldSend {
-		newStatus = "SKIPPED"
-	} else if sendErr != nil {
-		newStatus = "FAILED"
-		logger.Error("Failed to send notification", "log_id", logEntry.ID, "error", sendErr)
-	}
-	db.Model(&logEntry).Update("Status", newStatus)
-
-	logger.Info("Finished processing", "log_id", logEntry.ID, "status", newStatus)
-
+	logger.Info("Finished processing", "log_id", logEntry.ID, "status", status)
 	d.Ack(false)
 }
 
 // --- Sender Functions ---
+
+func send(n models.NotificationLog) error {
+	if dryRun {
+		// Lets a public demo run without messaging anyone. A recipient starting with "fail"
+		// simulates a provider error so the retry path can be exercised.
+		if strings.HasPrefix(n.Recipient, "fail") {
+			return errors.New("dry run: simulated provider failure")
+		}
+		logger.Info("Dry run: not sending", "log_id", n.ID, "type", n.Type)
+		return nil
+	}
+	switch n.Type {
+	case "sms":
+		return sendSMS(n)
+	case "email":
+		return sendEmail(n)
+	case "whatsapp":
+		return sendWhatsApp(n)
+	}
+	return errUnsupportedType
+}
 
 func sendSMS(n models.NotificationLog) error {
 	params := &twilioApi.CreateMessageParams{}
@@ -181,11 +249,20 @@ func sendEmail(n models.NotificationLog) error {
 	to := []string{n.Recipient}
 	smtpHost := "smtp.gmail.com"
 	smtpPort := "587"
-	subject := "Subject: A Notification from Your Project\r\n"
-	mime := "MIME-version: 1.0;\nContent-Type: text/html; charset=\"UTF-8\";\n\n"
-	body := "<html><body>" + n.Message + "</body></html>"
-	msg := []byte(subject + mime + body)
+	msg := emailMessage(from, n.Recipient, n.Message)
 	auth := smtp.PlainAuth("", from, password, smtpHost)
 	err := smtp.SendMail(smtpHost+":"+smtpPort, auth, from, to, msg)
 	return err
+}
+
+var stripNewlines = strings.NewReplacer("\r", "", "\n", "")
+
+// emailMessage builds the raw email. The recipient cannot add headers and the message cannot add HTML.
+func emailMessage(from, to, message string) []byte {
+	return []byte("From: " + stripNewlines.Replace(from) + "\r\n" +
+		"To: " + stripNewlines.Replace(to) + "\r\n" +
+		"Subject: A Notification from Your Project\r\n" +
+		"MIME-Version: 1.0\r\n" +
+		"Content-Type: text/html; charset=\"UTF-8\"\r\n\r\n" +
+		"<html><body>" + html.EscapeString(message) + "</body></html>")
 }

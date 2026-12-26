@@ -1,14 +1,15 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"time"
 
 	"github.com/PrateekKrishna/notification-system/internal/models"
+	"github.com/PrateekKrishna/notification-system/internal/queue"
 	"github.com/PrateekKrishna/notification-system/internal/utils"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -16,7 +17,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
-	gormlogger "gorm.io/gorm/logger"
 )
 
 var logger = slog.New(slog.NewJSONHandler(os.Stdout, nil))
@@ -37,9 +37,7 @@ func getEnv(key, fallback string) string {
 func main() {
 	// --- Database Connection ---
 	dsn := getEnv("DATABASE_URL", "host=localhost user=user password=password dbname=notifications_db port=5432 sslmode=disable")
-	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: gormlogger.Default.LogMode(gormlogger.Info), // log all SQL queries
-	})
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
 	if err != nil {
 		panic("Failed to connect to database!")
 	}
@@ -54,8 +52,8 @@ func main() {
 	ch, err := conn.Channel()
 	utils.FailOnError(logger, err, "Failed to open a channel")
 	defer ch.Close()
-	_, err = ch.QueueDeclare("notifications", true, false, false, false, nil)
-	utils.FailOnError(logger, err, "Failed to declare a queue")
+	utils.FailOnError(logger, queue.Declare(ch), "Failed to declare queues")
+	utils.ExitOnClose(logger, conn, ch)
 
 	// --- Redis Connection ---
 	// Supports both full URL (redis://user:pass@host:port) and plain host:port
@@ -72,6 +70,7 @@ func main() {
 
 	// --- Gin Router ---
 	router := gin.Default()
+	utils.FailOnError(logger, utils.TrustProxies(router), "Invalid TRUSTED_PROXIES")
 	router.Use(cors.Default())
 	v1 := router.Group("/v1")
 	{
@@ -88,22 +87,20 @@ func sendNotificationHandler(ch *amqp.Channel, db *gorm.DB) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var request models.NotificationRequest
 		if err := c.ShouldBindJSON(&request); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid request body"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "user_id, recipient, message and a type of sms, email or whatsapp are required"})
 			return
 		}
 
 		// 1. Check if the user exists AND has enabled the specific notification type.
 		var preferenceCount int64
-
-		// Debug: count ALL prefs for this user (no filter) to isolate the issue
-		var allPrefs int64
-		db.Model(&models.Preference{}).Where("user_id = ?", request.UserID).Count(&allPrefs)
-		logger.Info("DEBUG: checking preference", "user_id", request.UserID, "channel", request.Type, "all_prefs_for_user", allPrefs)
-
-		// Use raw SQL to bypass any GORM ORM magic
-		prefResult := db.Raw("SELECT COUNT(*) FROM preferences WHERE user_id = ? AND channel = ? AND enabled = true AND deleted_at IS NULL", request.UserID, request.Type).Scan(&preferenceCount)
-		logger.Info("DEBUG: preference query result", "count", preferenceCount, "error", prefResult.Error)
-
+		err := db.Model(&models.Preference{}).
+			Where("user_id = ? AND channel = ? AND enabled = ?", request.UserID, request.Type, true).
+			Count(&preferenceCount).Error
+		if err != nil {
+			logger.Error("Failed to read preferences", "error", err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to process request"})
+			return
+		}
 		if preferenceCount == 0 {
 			logger.Warn("Validation failed: User has not opted-in for this notification type or does not exist", "user_id", request.UserID, "type", request.Type)
 			c.JSON(http.StatusBadRequest, gin.H{"error": "User does not exist or has not enabled this notification type"})
@@ -133,8 +130,8 @@ func sendNotificationHandler(ch *amqp.Channel, db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		err = ch.PublishWithContext(c.Request.Context(), "", "notifications", false, false,
-			amqp.Publishing{ContentType: "application/json", Body: body},
+		err = ch.PublishWithContext(c.Request.Context(), "", queue.Main, false, false,
+			amqp.Publishing{ContentType: "application/json", DeliveryMode: amqp.Persistent, Body: body},
 		)
 		if err != nil {
 			logger.Error("Failed to publish message to RabbitMQ", "error", err)
@@ -151,8 +148,11 @@ func sendNotificationHandler(ch *amqp.Channel, db *gorm.DB) gin.HandlerFunc {
 // rateLimiter middleware for rate limiting.
 func rateLimiter() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx := context.Background()
-		key := c.ClientIP()
+		ctx := c.Request.Context()
+		// One counter per IP per minute. The window is part of the key, so a counter can never
+		// outlive its window even if setting the expiry fails.
+		window := time.Now().Unix() / int64(rateLimitWindow.Seconds())
+		key := fmt.Sprintf("ratelimit:%s:%d", c.ClientIP(), window)
 
 		count, err := redisClient.Incr(ctx, key).Result()
 		if err != nil {
