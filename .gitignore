@@ -19,3 +19,6 @@ frontend/.DS_Store
 # IDE files
 .idea/
 .vscode/
+
+# Go services built by start_dev.sh
+/bin/
