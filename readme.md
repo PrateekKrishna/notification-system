@@ -406,6 +406,7 @@ Never commit `.env`. Git already ignores it.
 | `TRUSTED_PROXIES` | Notification | Proxies allowed to report a visitor's IP address |
 | `PORT` | User Preference, Notification | Port to listen on |
 | `VITE_USER_PREF_API_URL`, `VITE_NOTIFICATION_API_URL` | Frontend | Public addresses of the two APIs |
+| `VITE_DEMO_MODE` | Frontend | `true` at build time shows a notice asking visitors to use made-up details |
 
 Only the Sender Service reads `.env`. Set variables for the other services in the shell or on your hosting platform. The start script sets `DATABASE_URL` itself.
 
