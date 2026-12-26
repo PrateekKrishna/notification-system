@@ -9,6 +9,8 @@ A system that sends notifications by **email**, **SMS** and **WhatsApp**. It res
 | **Data and messaging** | PostgreSQL, RabbitMQ, Redis |
 | **Providers** | Gmail (email), Twilio (SMS and WhatsApp) |
 
+**[Try the live demo](https://notification-system-sigma.vercel.app)**. It comes with three sample users, such as `demo-asha`. Messages are logged, not sent, and the first visit can be slow while the free servers wake up.
+
 **New to backend systems?** Begin with [New to this? Start here](#new-to-this-start-here). It explains every idea from scratch.
 
 ## Contents
@@ -430,7 +432,19 @@ start_dev.sh                 Starts everything locally
 
 ## Deployment
 
-There is no public demo at the moment. The project can run on any platform that supports Docker. The notes in [`railway-deploy-notes.txt`](railway-deploy-notes.txt) are for [Railway](https://railway.app).
+The [live demo](https://notification-system-sigma.vercel.app) runs entirely on free plans:
+
+| Part | Where it runs |
+|---|---|
+| User Preference, Notification and Sender services | [Railway](https://railway.com) |
+| Website | [Vercel](https://vercel.com), with `frontend` as the root directory |
+| PostgreSQL | [Neon](https://neon.com) |
+| Redis | [Upstash](https://upstash.com) |
+| RabbitMQ | [CloudAMQP](https://www.cloudamqp.com) |
+
+Railway and Vercel redeploy after every push to `main`.
+
+The project can also run on any platform that supports Docker. The notes in [`railway-deploy-notes.txt`](railway-deploy-notes.txt) describe hosting all seven parts on Railway, which needs a paid plan.
 
 1. Create PostgreSQL, Redis and RabbitMQ.
 2. Create four services from this repository, with the repository root as the build folder:
@@ -438,9 +452,11 @@ There is no public demo at the moment. The project can run on any platform that 
 | Service | Dockerfile | Variables |
 |---|---|---|
 | User Preference | `Dockerfile.user-preference` | `DATABASE_URL` |
-| Notification | `Dockerfile.notification` | `DATABASE_URL`, `RABBITMQ_URL`, `REDIS_URL`, `TRUSTED_PROXIES` |
+| Notification | `Dockerfile.notification` | `DATABASE_URL`, `RABBITMQ_URL`, `REDIS_URL`, `CLIENT_IP_HEADER` or `TRUSTED_PROXIES` |
 | Sender | `Dockerfile.sender` | `DATABASE_URL`, `RABBITMQ_URL`, `USER_PREF_SERVICE_URL`, `DRY_RUN`, provider logins |
 | Frontend | `frontend/Dockerfile` | `VITE_USER_PREF_API_URL`, `VITE_NOTIFICATION_API_URL` |
+
+Hosted databases and queues use encrypted addresses: `rediss://` for Redis and `amqps://` for RabbitMQ.
 
 Before making it public:
 
