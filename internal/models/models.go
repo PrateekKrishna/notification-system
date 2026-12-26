@@ -10,7 +10,7 @@ type NotificationLog struct {
 	Type      string
 	Message   string
 	Recipient string
-	Status    string // PENDING, SENT, FAILED, SKIPPED
+	Status    string // PENDING, RETRYING, SENT, FAILED, SKIPPED
 }
 
 // User defines the database table structure for registered users.
@@ -37,8 +37,8 @@ type QueueMessage struct {
 
 // NotificationRequest is the incoming request from the client.
 type NotificationRequest struct {
-	UserID    string `json:"user_id"`
-	Type      string `json:"type"`
-	Message   string `json:"message"`
-	Recipient string `json:"recipient"`
+	UserID    string `json:"user_id" binding:"required"`
+	Type      string `json:"type" binding:"required,oneof=sms email whatsapp"`
+	Message   string `json:"message" binding:"required,max=1600"`
+	Recipient string `json:"recipient" binding:"required"`
 }

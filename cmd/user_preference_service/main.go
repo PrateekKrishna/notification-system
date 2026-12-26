@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -80,20 +81,33 @@ func updatePreferencesHandler(db *gorm.DB) gin.HandlerFunc {
 			return
 		}
 
-		// Start a transaction
-		tx := db.Begin()
-
-		// Delete old preferences for this user
-		tx.Where("user_id = ?", id).Delete(&models.Preference{})
-
-		// Create new preferences
-		for _, pref := range newPrefs {
-			pref.UserID = id // Ensure user ID is set correctly
-			tx.Create(&pref)
+		// Copy only the fields a client may set. Reusing the ID of a fetched preference would
+		// collide with the old row and roll the whole update back.
+		prefs := make([]models.Preference, 0, len(newPrefs))
+		for _, p := range newPrefs {
+			prefs = append(prefs, models.Preference{UserID: id, Channel: p.Channel, Enabled: p.Enabled})
 		}
 
-		// Commit the transaction
-		tx.Commit()
+		err := db.Transaction(func(tx *gorm.DB) error {
+			if err := tx.First(&models.User{}, "id = ?", id).Error; err != nil {
+				return err
+			}
+			if err := tx.Unscoped().Where("user_id = ?", id).Delete(&models.Preference{}).Error; err != nil {
+				return err
+			}
+			if len(prefs) == 0 {
+				return nil
+			}
+			return tx.Create(&prefs).Error
+		})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": fmt.Sprintf("User %s not found", id)})
+			return
+		}
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save preferences"})
+			return
+		}
 
 		c.JSON(http.StatusOK, gin.H{
 			"status":  "success",

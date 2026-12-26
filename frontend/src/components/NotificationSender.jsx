@@ -19,26 +19,22 @@ const NotificationSender = () => {
     setForm({ ...form, [e.target.name]: e.target.value });
   };
 
-  const handleUserIdBlur = async () => {
+  // Fills in the recipient for the chosen channel; runs on user ID blur and on channel change.
+  const fillRecipient = async (type) => {
     if (!form.user_id) return;
     try {
       const response = await axios.get(`${USER_PREF_API}/v1/users/${form.user_id}`);
       if (response.data) {
         // Pre-fill recipient based on selected type, or just default to phone if not selected
-        const recipient = form.type === 'email' ? response.data.email : response.data.phone_number;
+        const recipient = type === 'email' ? response.data.email : response.data.phone_number;
         setForm(prev => ({ ...prev, recipient: recipient || prev.recipient }));
         setStatus(`Found user: ${response.data.name}`);
       }
-    } catch (error) {
+    } catch {
        // We don't error out loudly here, just let them type it manually
-       setStatus(`User ${form.user_id} not found natively.`);
+       setStatus(`User ${form.user_id} not found. You can enter the recipient manually.`);
     }
   }
-
-  // Effect to re-evaluate recipient when type changes
-  React.useEffect(() => {
-    if (form.user_id) handleUserIdBlur();
-  }, [form.type]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -48,7 +44,6 @@ const NotificationSender = () => {
       if (response.status === 202) {
         setStatus('Notification accepted successfully!');
       }
-      console.log(form);
     } catch (error) {
       setStatus(`Error: ${error.response?.data?.error || error.message}`);
       setPopup({ show: true, message: error.response?.data?.error || error.message });
@@ -61,7 +56,7 @@ const NotificationSender = () => {
       <form onSubmit={handleSubmit} className="space-y-5">
         <div>
           <label htmlFor="user_id" className="block text-sm font-medium text-slate-300 mb-2">User ID</label>
-          <input type="text" name="user_id" placeholder="e.g. user123" value={form.user_id} onChange={handleChange} onBlur={handleUserIdBlur} className="w-full p-3 rounded-xl bg-black/20 text-white border border-white/10 focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent transition-all placeholder-slate-500" />
+          <input type="text" name="user_id" placeholder="e.g. user123" value={form.user_id} onChange={handleChange} onBlur={() => fillRecipient(form.type)} className="w-full p-3 rounded-xl bg-black/20 text-white border border-white/10 focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent transition-all placeholder-slate-500" />
         </div>
         <div>
           <label htmlFor="type" className="block text-sm font-medium text-slate-300 mb-2">Channel</label>
@@ -69,7 +64,7 @@ const NotificationSender = () => {
             <select
               name="type"
               value={form.type}
-              onChange={handleChange}
+              onChange={(e) => { handleChange(e); fillRecipient(e.target.value); }}
               className="w-full p-3 rounded-xl bg-black/20 text-white border border-white/10 focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent transition-all appearance-none cursor-pointer"
               required
             >
@@ -102,8 +97,8 @@ const NotificationSender = () => {
         </button>
       </form>
       {status && status !== 'Sending...' && (
-        <div className="mt-6 p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-center animate-fade-in">
-          <p className="text-sm font-medium text-emerald-400">{status}</p>
+        <div className={`mt-6 p-3 rounded-lg border text-center animate-fade-in ${status.startsWith('Error') ? 'bg-rose-500/10 border-rose-500/20 text-rose-400' : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-400'}`}>
+          <p className="text-sm font-medium">{status}</p>
         </div>
       )}
       <Popup

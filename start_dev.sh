@@ -1,74 +1,59 @@
 #!/bin/bash
 
-# A script to start all development services for the notification system.
-# It starts Docker containers, all Go microservices in the background,
-# and the React frontend in the foreground.
+# Starts the whole system for local development: databases in Docker, the three Go services and
+# the React frontend. Press Ctrl+C to stop everything it started.
 
-# --- Cleanup Function ---
-# This function will be called when the script is stopped (e.g., with Ctrl+C).
-# It ensures all background Go processes are terminated.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+pids=()
 cleanup() {
+    trap - EXIT INT TERM
     echo ""
-    echo "--- Shutting down services ---"
-    # Kill all background Go processes started by this script
-    pkill -f "cmd/user_preference_service"
-    pkill -f "cmd/notification_service"
-    pkill -f "cmd/sender_service"
-    # Kill the Vite dev server
-    pkill -f "vite"
-    echo "Backend and frontend services stopped."
-    # Stop docker containers
+    echo "--- Shutting down ---"
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        kill "$pid" 2>/dev/null || true
+    done
     docker compose down
-    echo "Docker containers stopped."
-    exit
 }
-
-# Trap the EXIT signal to run the cleanup function
 trap cleanup EXIT
+trap 'exit 130' INT TERM
 
-# --- Main Script ---
-echo "--- Starting development environment ---"
-
-# 1. Start Docker containers (Postgres, RabbitMQ, Redis) in detached mode
-echo "-> Starting Docker containers..."
-docker compose up -d
-echo "Docker containers started."
-echo ""
-
-# Give services a moment to initialize
-sleep 5
-
-# 2. Start Backend Go Services in the background
-echo "-> Starting Go microservices..."
-
-# User Preference Service
-(cd cmd/user_preference_service && go run main.go) &
-echo "User Preference Service started on port 8081."
-
-# Notification Service
-(cd cmd/notification_service && go run main.go) &
-echo "Notification Service started on port 8082."
-
-# Sender Service
-(cd cmd/sender_service && go run main.go) &
-echo "Sender Service started."
-echo ""
-
-# 3. Start Frontend React App in the foreground
-echo "-> Starting React frontend (Vite)..."
-
-# Check for and kill any process already running on the frontend port
-FRONTEND_PORT=5173
-echo "Checking for existing process on port $FRONTEND_PORT..."
-# The '-t' flag makes lsof only output the PID
-PID=$(lsof -t -i:$FRONTEND_PORT)
-
-if [ -n "$PID" ]; then
-    echo "Found existing frontend process on port $FRONTEND_PORT (PID: $PID). Killing it..."
-    kill -9 $PID
-    sleep 1 # Give a moment for the port to be released
+if [ ! -f .env ]; then
+    cp .env.example .env
+    echo "-> Created .env. DRY_RUN is on, so messages are logged instead of sent."
 fi
 
-echo "You can stop all services by pressing Ctrl+C in this terminal."
-echo ""
-(cd frontend && npm run dev)
+# Run with POSTGRES_PORT=5433 if something else already uses 5432.
+export POSTGRES_PORT="${POSTGRES_PORT:-5432}"
+export DATABASE_URL="host=localhost user=user password=password dbname=notifications_db port=$POSTGRES_PORT sslmode=disable"
+
+echo "-> Starting PostgreSQL, RabbitMQ and Redis, and waiting until they are ready..."
+docker compose up -d --wait
+
+echo "-> Building the Go services..."
+mkdir -p bin
+go build -o bin/ ./cmd/...
+
+echo "-> Starting the Go services..."
+./bin/user_preference_service &
+pids+=($!)
+# It creates the user tables, so let it finish before the others connect.
+ready=""
+for _ in $(seq 30); do
+    if curl -sf -o /dev/null http://localhost:8081/v1/users; then ready=1; break; fi
+    sleep 1
+done
+[ -n "$ready" ] || { echo "The user preference service did not start. See the log above."; exit 1; }
+./bin/notification_service &
+pids+=($!)
+./bin/sender_service &
+pids+=($!)
+
+if [ ! -d frontend/node_modules ]; then
+    echo "-> Installing frontend packages..."
+    npm ci --prefix frontend
+fi
+
+echo "-> Starting the frontend. Press Ctrl+C to stop everything."
+npm run dev --prefix frontend
