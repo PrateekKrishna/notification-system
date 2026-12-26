@@ -35,7 +35,11 @@ func ExitOnClose(logger *slog.Logger, conn *amqp.Connection, ch *amqp.Channel) {
 // TrustProxies sets which proxies may supply the client IP through X-Forwarded-For. Gin trusts
 // everyone by default, which lets a caller dodge the rate limit by inventing IP addresses.
 // TRUSTED_PROXIES is a comma-separated list of IPs or CIDRs; empty means trust none.
+// CLIENT_IP_HEADER names a header the hosting platform always sets to the visitor's IP, such as
+// X-Real-IP on Railway. It takes priority. Only set it where callers cannot supply it themselves.
 func TrustProxies(router *gin.Engine) error {
+	router.TrustedPlatform = strings.TrimSpace(os.Getenv("CLIENT_IP_HEADER"))
+
 	var proxies []string
 	for _, p := range strings.Split(os.Getenv("TRUSTED_PROXIES"), ",") {
 		if p = strings.TrimSpace(p); p != "" {

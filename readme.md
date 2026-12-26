@@ -404,6 +404,7 @@ Never commit `.env`. Git already ignores it.
 | `RABBITMQ_URL` | Notification, Sender | RabbitMQ connection |
 | `REDIS_URL` | Notification | Redis connection |
 | `TRUSTED_PROXIES` | Notification | Proxies allowed to report a visitor's IP address |
+| `CLIENT_IP_HEADER` | Notification | Header in which the hosting platform reports the visitor's IP address, such as `X-Real-IP` on Railway. Takes priority over `TRUSTED_PROXIES` |
 | `PORT` | User Preference, Notification | Port to listen on |
 | `VITE_USER_PREF_API_URL`, `VITE_NOTIFICATION_API_URL` | Frontend | Public addresses of the two APIs |
 | `VITE_DEMO_MODE` | Frontend | `true` at build time shows a notice asking visitors to use made-up details |
@@ -444,7 +445,7 @@ There is no public demo at the moment. The project can run on any platform that 
 Before making it public:
 
 - **Set `DRY_RUN=true` for a demo.** The APIs have no login, so otherwise anyone could send messages from your accounts.
-- **Set `TRUSTED_PROXIES`** to your platform's proxy range. Without it, all visitors behind the proxy share one rate limit.
+- **Tell the rate limiter how to find visitors' addresses.** On Railway, set `CLIENT_IP_HEADER=X-Real-IP`. Elsewhere, set `TRUSTED_PROXIES` to your platform's proxy range. Without either, visitors are counted by the proxy's address instead of their own.
 - **Turn on automatic restarts.** The Notification and Sender services exit if they lose RabbitMQ, so that the platform restarts them with a new connection.
 
 ## Command reference
