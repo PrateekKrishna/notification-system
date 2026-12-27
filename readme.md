@@ -11,14 +11,11 @@ A system that sends notifications by **email**, **SMS** and **WhatsApp**. It res
 
 **[Try the live demo](https://notification-system-sigma.vercel.app)**. It comes with three sample users, such as `demo-asha`. Messages are logged, not sent, and the first visit can be slow while the free servers wake up.
 
-**New to backend systems?** Begin with [New to this? Start here](#new-to-this-start-here). It explains every idea from scratch.
-
 ## Contents
 
-- [New to this? Start here](#new-to-this-start-here)
 - [Architecture](#architecture)
 - [Run it locally](#run-it-locally)
-- [Try it with real commands](#try-it-with-real-commands)
+- [Usage example](#usage-example)
 - [API reference](#api-reference)
 - [How retries work](#how-retries-work)
 - [Data model](#data-model)
@@ -29,146 +26,6 @@ A system that sends notifications by **email**, **SMS** and **WhatsApp**. It res
 - [Troubleshooting](#troubleshooting)
 - [Design decisions](#design-decisions)
 - [Limitations](#limitations)
-
-## New to this? Start here
-
-This part assumes no knowledge of backend systems. If you already know about queues and microservices, skip to [Architecture](#architecture).
-
-### 1. The problem
-
-Imagine an online shop that sends an email after each order. The simplest code sends the email while the customer waits:
-
-```text
-Customer clicks Buy → save order → send email → show "Thank you"
-```
-
-This causes three problems:
-
-- **It is slow.** The customer waits for the email provider.
-- **It is fragile.** If the provider is down, the order page may show an error, or the email may be lost.
-- **It copes badly with rushes.** A thousand orders at once means a thousand emails at once.
-
-This project solves them by separating *accepting* a notification from *sending* it.
-
-### 2. A restaurant comparison
-
-| Restaurant | This system | Job |
-|---|---|---|
-| Waiter | **Notification Service** | Takes the order, checks it and answers quickly |
-| Ticket rail | **RabbitMQ** | Holds orders until someone is free |
-| Cook | **Sender Service** | Works through the orders in the background |
-| Customer notes ("no nuts") | **User Preference Service** | Remembers what each person wants |
-| Order book | **PostgreSQL** | Permanent record of every order |
-| Doorman with a counter | **Redis** | Stops one person flooding the restaurant |
-
-The waiter does not stand in the kitchen while your food cooks. In the same way, this system replies "accepted" at once and sends the message a moment later.
-
-### 3. What is an API?
-
-An **API** is how programs talk to each other. One program sends a **request** and gets back a **response**, usually as text in a format called **JSON**. Each response has a status code:
-
-| Code | Meaning | Example here |
-|---|---|---|
-| `200` | OK | Preferences saved |
-| `201` | Created | User registered |
-| `202` | Accepted, will be done later | Notification queued |
-| `400` | The request has a problem | User has not opted in to SMS |
-| `404` | Not found | No such user |
-| `429` | Too many requests | Rate limit reached |
-| `500` | Something broke on the server | Database unavailable |
-
-`202` is the interesting one. It means "we have your request", not "the message has been sent".
-
-### 4. What is a microservice?
-
-A **microservice** is a small program with one main job. This system has three. If the sender stops, users can still register and new notifications can still be accepted. They wait in the queue until it returns.
-
-The cost is more moving parts. A small app is often better as a single program.
-
-### 5. What is a message queue?
-
-A **queue** is a waiting line for work. One program (the **producer**) adds messages, and another (the **consumer**) takes them out. **RabbitMQ** is the program that runs the queue.
-
-When the consumer finishes a message, it sends an **acknowledgement**, or **ack**. If it crashes before the ack, RabbitMQ gives the message out again, so work is not forgotten.
-
-Only the notification's ID travels through the queue. The full details stay in the database.
-
-### 6. What does each data store do?
-
-| Tool | What it is | Used here for |
-|---|---|---|
-| **PostgreSQL** | A database that stores data on disk in tables | Users, preferences and the history of every notification |
-| **Redis** | A very fast store that keeps data in memory | Counting requests for the rate limit |
-| **RabbitMQ** | A message queue | Notifications waiting to be sent or retried |
-
-### 7. What is rate limiting?
-
-A **rate limit** stops one visitor from sending too many requests. Here, each IP address can make 20 notification requests per minute. After that, the service answers `429` until the next minute.
-
-Redis keeps one counter per address per minute. Think of a doorman who starts a fresh tally every minute.
-
-### 8. What is a retry with backoff?
-
-Many failures are temporary: a network glitch, or a provider restarting. Trying again usually helps, but trying again *immediately* can make an overloaded provider worse.
-
-**Backoff** means waiting longer each time. This system waits 5 seconds, then 30 seconds, then 2 minutes. If the message still fails after that, it is marked `FAILED`.
-
-### 9. Putting it together: the life of one notification
-
-```mermaid
-sequenceDiagram
-    actor You
-    participant N as Notification Service
-    participant DB as PostgreSQL
-    participant Q as RabbitMQ
-    participant S as Sender Service
-    participant P as Gmail or Twilio
-    You->>N: Send "Hello!" to asha by email
-    N->>N: Within the rate limit?
-    N->>DB: Has asha turned on email?
-    DB-->>N: Yes
-    N->>DB: Save notification as PENDING
-    N->>Q: Add its ID to the queue
-    N-->>You: 202 Accepted
-    Q->>S: Here is a notification ID
-    S->>DB: Load the details
-    S->>S: Check preferences again
-    S->>P: Send the message
-    P-->>S: OK
-    S->>DB: Mark as SENT
-    S-->>Q: Ack, finished
-```
-
-You get your answer in the middle of this diagram. Everything after `202 Accepted` happens in the background.
-
-### 10. What are Docker and Docker Compose?
-
-**Docker** runs programs in isolated boxes called **containers**, so you do not have to install PostgreSQL, RabbitMQ and Redis yourself. **Docker Compose** starts several containers together from one file, [`docker-compose.yml`](docker-compose.yml).
-
-### Glossary
-
-| Word | Meaning |
-|---|---|
-| **Ack** | A consumer telling the queue that a message is finished |
-| **Asynchronous** | Done later, without making the caller wait |
-| **Backoff** | Waiting longer between each retry |
-| **Consumer / producer** | A program that takes messages from, or adds them to, a queue |
-| **Container** | An isolated box that runs a program with everything it needs |
-| **Dead-lettering** | RabbitMQ moving an expired or rejected message to another queue |
-| **Dry run** | Going through every step without really sending anything |
-| **Endpoint** | One address of an API, such as `/v1/users` |
-| **Environment variable** | A setting given to a program from outside its code |
-| **Goroutine** | A lightweight task that Go can run alongside others |
-| **Opt-in** | A user choosing to receive messages on a channel |
-| **TTL** | Time to live: how long something is kept before it expires |
-
-### Suggested reading order
-
-1. [Run it locally](#run-it-locally) and send a notification from the web page.
-2. Follow [Try it with real commands](#try-it-with-real-commands), and watch a message fail and retry.
-3. Read [`internal/models/models.go`](internal/models/models.go) for the data.
-4. Read `sendNotificationHandler` in [`cmd/notification_service/main.go`](cmd/notification_service/main.go), then `processMessage` in [`cmd/sender_service/main.go`](cmd/sender_service/main.go).
-5. Read [`internal/queue/queue.go`](internal/queue/queue.go) for the retry queues.
 
 ## Architecture
 
@@ -201,6 +58,34 @@ flowchart TB
 | [Notification Service](cmd/notification_service/main.go) | 8082 | Applies the rate limit, checks the request, saves it and queues it |
 | [Sender Service](cmd/sender_service/main.go) | None | Takes notifications from the queue, sends them and retries failures |
 
+### Request flow
+
+```mermaid
+sequenceDiagram
+    actor C as Client
+    participant N as Notification Service
+    participant DB as PostgreSQL
+    participant Q as RabbitMQ
+    participant S as Sender Service
+    participant P as Gmail or Twilio
+    C->>N: POST /v1/notifications
+    N->>N: Check rate limit (Redis)
+    N->>DB: Check channel opt-in
+    DB-->>N: Enabled
+    N->>DB: Save notification as PENDING
+    N->>Q: Publish notification ID
+    N-->>C: 202 Accepted
+    Q->>S: Deliver notification ID
+    S->>DB: Load notification
+    S->>S: Recheck opt-in (User Preference Service)
+    S->>P: Send the message
+    P-->>S: OK
+    S->>DB: Mark as SENT
+    S-->>Q: Ack
+```
+
+Only the notification ID goes through the queue. The payload stays in PostgreSQL, which is the source of truth for status. The message is acknowledged after processing, so RabbitMQ redelivers it if the sender crashes partway through.
+
 ## Run it locally
 
 You need [Docker](https://docs.docker.com/get-docker/) (running), [Go](https://go.dev/dl/) 1.24.5 or newer, and [Node.js](https://nodejs.org/) 20.19 or 22.12 and newer. The start script is written for macOS and Linux.
@@ -229,9 +114,9 @@ POSTGRES_PORT=5433 ./start_dev.sh
 
 These logins are for local use only.
 
-**Nothing is really sent by default.** `DRY_RUN` is on in `.env`, so messages are logged instead. To send real ones, see [Configuration](#configuration).
+**Dry run is on by default.** With `DRY_RUN` set in `.env`, messages are logged instead of sent. To send real ones, see [Configuration](#configuration).
 
-## Try it with real commands
+## Usage example
 
 Start the system, then run these in a second terminal.
 
@@ -266,7 +151,7 @@ curl -X PUT localhost:8081/v1/users/asha/preferences -H 'Content-Type: applicati
 {"log_id":1,"status":"Notification accepted"}
 ```
 
-**5. Watch a message fail and retry.** In dry-run mode, a recipient that starts with `fail` simulates a provider error:
+**5. Trigger a failure and its retries.** In dry-run mode, a recipient that starts with `fail` simulates a provider error:
 
 ```bash
 curl -X POST localhost:8082/v1/notifications -H 'Content-Type: application/json' \
@@ -342,7 +227,7 @@ stateDiagram-v2
 
 A notification can also go straight to `FAILED` if it cannot be added to the queue.
 
-The sender does not sit and wait between attempts. It uses RabbitMQ as a timer:
+Delays are handled by RabbitMQ, not by timers in the sender:
 
 1. Three extra queues hold waiting messages: `notifications.retry.5s`, `notifications.retry.30s` and `notifications.retry.2m0s`.
 2. When a send fails, the sender puts the message in the next one, with a header counting the attempts.
